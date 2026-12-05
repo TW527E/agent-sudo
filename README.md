@@ -21,7 +21,7 @@ $ agent-sudo log 5
 
 ## Requirements
 
-- Linux with `/proc`, polkit (`pkexec`), sudo, Python ≥ 3.8, bash
+- Linux with `/proc`, polkit (`pkexec`), sudo, Python 3 (tested on 3.11+), bash
   (sudo ≥ 1.9.8 also logs exit codes; on older sudo or sudo-rs the installer leaves that out)
 - systemd-journald for `agent-sudo log`
 

@@ -15,7 +15,7 @@ $ agent-sudo log 5
 
 ## 需求
 
-- 有 `/proc` 的 Linux、polkit（`pkexec`）、sudo、Python 3.8 以上、bash
+- 有 `/proc` 的 Linux、polkit（`pkexec`）、sudo、Python 3（已測試 3.11 以上）、bash
   （sudo 1.9.8 以上才會記錄結束碼；較舊的 sudo 或 sudo-rs，安裝程式會略過這項）
 - `agent-sudo log` 需要 systemd-journald
 
