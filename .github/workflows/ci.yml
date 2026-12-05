@@ -11,8 +11,9 @@ jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        python: ["3.8", "3.12", "3.13"]
+        python: ["3.11", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -34,5 +35,6 @@ jobs:
           shellcheck agent-sudo install.sh
           python3 -I -c 'import sys; compile(open(sys.argv[1]).read(), sys.argv[1], "exec")' agent-sudo-helper
           sed 's/@USER@/nobody/' agent-sudo.sudoers > rendered.sudoers
-          sudo visudo -cf rendered.sudoers
+          # Same fallback as install.sh for sudo builds without log_exit_status.
+          sudo visudo -cf rendered.sudoers || { sed -i 's/, log_exit_status$//' rendered.sudoers; sudo visudo -cf rendered.sudoers; }
           xmllint --noout io.github.tw527e.agent-sudo.policy

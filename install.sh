@@ -32,7 +32,12 @@ case ${1:-install} in
     trap 'rm -f "$stage"' EXIT
     (umask 077; sed "s/@USER@/$user/" agent-sudo.sudoers >"$stage")
     chown root:root "$stage"; chmod 0440 "$stage"
-    visudo -cf "$stage" >/dev/null || { echo "sudoers 範本驗證失敗 / sudoers template failed validation" >&2; exit 1; }
+    if ! visudo -cf "$stage" >/dev/null 2>&1; then
+      # sudo < 1.9.8 and sudo-rs have no log_exit_status: drop it and say so.
+      sed -i 's/, log_exit_status$//' "$stage"
+      visudo -cf "$stage" >/dev/null || { echo "sudoers 範本驗證失敗 / sudoers template failed validation" >&2; exit 1; }
+      echo "注意：這個 sudo 不支援 log_exit_status，agent-sudo log 不會顯示結束碼 / note: this sudo lacks log_exit_status; agent-sudo log will not show exit codes" >&2
+    fi
     install -d -o root -g root -m 0755 /usr/local/libexec
     install -o root -g root -m 0755 agent-sudo-helper "$HELPER"
     install -o root -g root -m 0755 agent-sudo /usr/local/bin/agent-sudo
