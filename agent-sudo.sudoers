@@ -1,0 +1,8 @@
+# agent-sudo: the helper itself refuses `run` unless the caller descends
+# from an agent app process granted through pkexec.
+# install.sh replaces @USER@ with the user who ran it.
+Defaults!/usr/local/libexec/agent-sudo-helper env_reset, log_exit_status
+@USER@ ALL=(root) NOPASSWD: /usr/local/libexec/agent-sudo-helper run *, \
+    /usr/local/libexec/agent-sudo-helper revoke, /usr/local/libexec/agent-sudo-helper revoke --all, \
+    /usr/local/libexec/agent-sudo-helper status, /usr/local/libexec/agent-sudo-helper status --json, \
+    /usr/local/libexec/agent-sudo-helper list, /usr/local/libexec/agent-sudo-helper list --json

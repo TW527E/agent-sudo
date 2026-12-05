@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>agent-sudo</vendor>
+  <action id="io.github.tw527e.agent-sudo.grant">
+    <description>Let an AI agent app use root until it is closed</description>
+    <message>允許這個 Agent 程式在關閉前免確認使用 root
+Allow this agent app to use root without asking until it is closed:
+$(command_line)</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/agent-sudo-helper</annotate>
+  </action>
+</policyconfig>

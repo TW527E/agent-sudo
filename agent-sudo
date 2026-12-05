@@ -1,0 +1,73 @@
+#!/bin/bash
+# agent-sudo — approve once, then an AI agent app may run root commands
+# without asking until that app is closed (or an optional time limit passes).
+set -euo pipefail
+H=/usr/local/libexec/agent-sudo-helper
+
+usage() {
+  cat >&2 <<'USAGE'
+用法 / usage:
+  agent-sudo grant [--ttl 2h]   跳出一次確認；同意後到 Agent 程式關閉前（或時限到）都不再詢問
+  agent-sudo <command...>       以 root 執行（需要已授權）
+  agent-sudo -- <command...>    同上；命令名稱和子命令撞名時使用
+  agent-sudo status [--json]    查看這個 Agent 是否已授權（0=已授權, 1=未授權）
+  agent-sudo list [--json]      列出你所有有效的授權
+  agent-sudo revoke [--all]     立刻撤銷這個 Agent 的授權（--all：全部）
+  agent-sudo log [N]            顯示最近 N 筆授權與 root 指令事件（含結束碼，預設 20）
+  agent-sudo doctor             檢查安裝與目前環境
+  agent-sudo version
+USAGE
+  exit 64
+}
+
+case ${1:-} in
+  ""|-h|--help) usage ;;
+  grant)
+    shift
+    ttl=()
+    while (($#)); do
+      ((${#ttl[@]} == 0)) || { echo "agent-sudo: grant takes at most one --ttl" >&2; usage; }
+      case $1 in
+        --ttl) (($# >= 2)) || usage; ttl=(--ttl "$2"); shift 2 ;;
+        --ttl=*) ttl=(--ttl "${1#*=}"); shift ;;
+        *) echo "agent-sudo: unknown grant option: $1" >&2; usage ;;
+      esac
+    done
+    # Fail before the dialog; the helper re-validates as root.
+    if ((${#ttl[@]})); then
+      d=${ttl[1]}
+      declare -A unit=([s]=1 [m]=60 [h]=3600 [d]=86400)
+      if ! [[ $d =~ ^([1-9][0-9]{0,6})([smhd])$ ]] \
+         || (( BASH_REMATCH[1] * unit[${BASH_REMATCH[2]}] < 60 || BASH_REMATCH[1] * unit[${BASH_REMATCH[2]}] > 2592000 )); then
+        echo "agent-sudo: bad duration '$d' (use e.g. 30m, 2h, 1d; 1m–30d)" >&2; exit 64
+      fi
+    fi
+    app=$("$H" find-app) || exit $?
+    read -r pid name <<<"$app"
+    exec /usr/bin/pkexec "$H" grant "$name" "$pid" "${ttl[@]}" ;;
+  revoke|status|list)
+    exec sudo -n "$H" "$@" ;;
+  log)
+    n=${2:-20}
+    [[ $n =~ ^[1-9][0-9]{0,4}$ ]] || usage
+    # Trusted fields only (_UID/_EXE are set by journald): anyone can log with
+    # an arbitrary SYSLOG_IDENTIFIER. setuid sudo logs with the caller's _UID.
+    # Shows grant/run/revoke events plus sudo's EXIT= lines; N counts events.
+    exec journalctl -q --no-pager -o short-iso -n "$n" \
+      --grep '^(grant|run|revoke|revoke-all|expire) |agent-sudo-helper run' \
+      _UID=0 SYSLOG_IDENTIFIER=agent-sudo-helper + _EXE=/usr/bin/sudo SYSLOG_IDENTIFIER=sudo ;;
+  doctor|version|--version)
+    if [[ ! -x $H ]]; then
+      # Not installed yet: run the helper next to this script, if there is one.
+      here=$(dirname -- "$(readlink -f -- "$0")")
+      [[ -x $here/agent-sudo-helper ]] || { echo "agent-sudo: 尚未安裝 / not installed ($H missing)" >&2; exit 1; }
+      H=$here/agent-sudo-helper
+    fi
+    exec "$H" "$1" ;;
+  --)
+    shift
+    (($#)) || usage
+    exec sudo -n "$H" run -- "$@" ;;
+  *)
+    exec sudo -n "$H" run -- "$@" ;;
+esac

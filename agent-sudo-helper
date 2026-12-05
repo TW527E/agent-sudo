@@ -1,0 +1,527 @@
+#!/usr/bin/python3 -I
+"""Root side of agent-sudo.
+
+grant NAME PID [--ttl DUR]   (via pkexec, needs one approval): trust one
+        allowlisted agent app process until it exits, or until DUR passes.
+run -- CMD [ARGS...]         (via sudo NOPASSWD): run a command as root, only
+        if the caller descends from a granted, still-running process.
+revoke [--all] / status [--json] / list [--json]   (via sudo NOPASSWD).
+find-app / doctor / version  (unprivileged).
+
+Trust model: processes of the same uid are not isolated from each other by
+this tool. Anything that can control a granted app (or run under it) gets root.
+"""
+import fcntl
+import fnmatch
+import json
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import syslog
+import tempfile
+import time
+
+VERSION = "2.1.0"
+GRANT_DIR = "/run/agent-sudo"
+LOCK_NAME = ".lock"
+CONFIG = "/etc/agent-sudo.conf"
+SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/bin"
+HELPER = "/usr/local/libexec/agent-sudo-helper"
+WRAPPER = "/usr/local/bin/agent-sudo"
+POLICY = "/usr/share/polkit-1/actions/io.github.tw527e.agent-sudo.policy"
+TTL_MIN, TTL_MAX = 60, 30 * 86400
+TTL_RE = re.compile(r"([1-9][0-9]{0,6})([smhd])")
+TTL_UNIT = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+LOG_CMD_MAX = 2000
+
+
+def die(msg, code=126):
+    print(f"agent-sudo: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def log(msg):
+    syslog.syslog(syslog.LOG_AUTHPRIV | syslog.LOG_NOTICE, msg)
+
+
+def boottime():
+    # Monotonic and counts suspend; unaffected by wall-clock changes.
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+# ---------------------------------------------------------------- processes
+
+def stat_fields(pid):
+    # comm may contain spaces or ')', so split after the last ')'
+    with open(f"/proc/{pid}/stat") as f:
+        rest = f.read().rsplit(")", 1)[1].split()
+    return int(rest[1]), rest[19]  # ppid, starttime
+
+
+def proc_uid(pid):
+    return os.stat(f"/proc/{pid}").st_uid
+
+
+def proc_exe(pid):
+    try:
+        return os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        return ""
+
+
+def exe_id(pid):
+    """(dev, ino) of the image pid runs. Survives the file being replaced on
+    disk (package upgrade), changes if the process execs another binary."""
+    try:
+        st = os.stat(f"/proc/{pid}/exe")
+    except OSError:
+        return None
+    return [st.st_dev, st.st_ino]
+
+
+def ancestors(pid):
+    """Yield (pid, starttime) from pid up to, not including, init.
+
+    Each parent is confirmed after reading it: the child must still be alive
+    with the same start time and still name that parent. A live process's
+    ppid always points at a live process, so the parent we read cannot be a
+    recycled pid. Stops (fails closed) on any change.
+    """
+    try:
+        ppid, start = stat_fields(pid)
+    except (OSError, ValueError, IndexError):
+        return
+    while pid > 1:
+        yield pid, start
+        if ppid <= 1:
+            return
+        try:
+            gppid, pstart = stat_fields(ppid)
+            if stat_fields(pid) != (ppid, start):
+                return
+        except (OSError, ValueError, IndexError):
+            return
+        pid, ppid, start = ppid, gppid, pstart
+
+
+def alive(pid, start):
+    try:
+        return stat_fields(int(pid))[1] == start
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+# ------------------------------------------------------------------- config
+
+def allowed_exes(path=None):
+    try:
+        with open(path or CONFIG) as f:
+            lines = [l.strip() for l in f]
+    except FileNotFoundError:
+        return []
+    return [l for l in lines if l and not l.startswith("#")]
+
+
+def find_app(uid):
+    """Topmost ancestor owned by uid whose binary is on the allowlist.
+
+    Returns a snapshot (pid, start, exe, exe_id) taken while it was checked,
+    so the grant records exactly what passed the allowlist.
+    """
+    patterns = allowed_exes()
+    found = None
+    for pid, start in ancestors(os.getpid()):
+        try:
+            owner = proc_uid(pid)
+        except OSError:
+            continue
+        exe = proc_exe(pid)
+        ident = exe_id(pid)
+        if (owner == uid and exe and ident and exe == proc_exe(pid)
+                and any(fnmatch.fnmatchcase(exe, p) for p in patterns)):
+            found = (pid, start, exe, ident)
+    return found
+
+
+def parse_ttl(text):
+    """'90m' -> 5400. Raises ValueError outside TTL_MIN..TTL_MAX."""
+    m = TTL_RE.fullmatch(text or "")
+    if not m:
+        raise ValueError(f"bad duration {text!r} (use e.g. 30m, 2h, 1d)")
+    secs = int(m.group(1)) * TTL_UNIT[m.group(2)]
+    if not TTL_MIN <= secs <= TTL_MAX:
+        raise ValueError(f"duration must be between 1m and 30d, got {text!r}")
+    return secs
+
+
+def fmt_secs(secs):
+    secs = max(0, int(secs))
+    d, rem = divmod(secs, 86400)
+    h, rem = divmod(rem, 3600)
+    m, s = divmod(rem, 60)
+    parts = [f"{v}{u}" for v, u in ((d, "d"), (h, "h"), (m, "m")) if v]
+    return "".join(parts) or f"{s}s"
+
+
+# ------------------------------------------------------------------- grants
+
+def lock():
+    """Serialize every reader/writer of GRANT_DIR. Released on exit or exec
+    (Python fds are close-on-exec)."""
+    fd = os.open(os.path.join(GRANT_DIR, LOCK_NAME), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def grant_path(pid, start):
+    return os.path.join(GRANT_DIR, f"{pid}-{start}")
+
+
+def is_grant_name(name):
+    return not name.startswith(".")
+
+
+def read_grant(path):
+    """Return the grant dict, or None if missing/unreadable."""
+    try:
+        with open(path) as f:
+            text = f.read()
+    except OSError:
+        return None
+    try:
+        g = json.loads(text)
+        if isinstance(g, dict) and isinstance(g.get("uid"), int):
+            return g
+    except ValueError:
+        pass
+    lines = text.splitlines()  # v1 format: uid, exe, granted_at
+    try:
+        return {"uid": int(lines[0]), "exe": lines[1], "granted": int(lines[2]),
+                "expires": None}
+    except (IndexError, ValueError):
+        return None
+
+
+def write_grant(path, data):
+    fd, tmp = tempfile.mkstemp(dir=GRANT_DIR, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f)
+            f.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def remove(path):
+    try:
+        os.unlink(path)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def grant_valid(name, g):
+    """A grant counts while its process lives, runs the same image, and has not expired."""
+    pid, _, start = name.partition("-")
+    if g is None or not g.get("exe") or not alive(pid, start):
+        return False
+    if g.get("exe_id"):
+        if exe_id(pid) != g["exe_id"]:
+            return False  # the process exec'd into another binary
+    elif proc_exe(pid) != g["exe"]:  # v1 grant: path only
+        return False
+    if g.get("boot_deadline") is not None:
+        return boottime() < g["boot_deadline"]
+    exp = g.get("expires")
+    return exp is None or time.time() < exp
+
+
+def prune():
+    """Caller must hold lock()."""
+    for name in os.listdir(GRANT_DIR):
+        path = os.path.join(GRANT_DIR, name)
+        if name == LOCK_NAME:
+            continue
+        if name.startswith(".tmp-"):
+            try:
+                if time.time() - os.lstat(path).st_mtime > 60:
+                    remove(path)
+            except OSError:
+                pass
+            continue
+        if not grant_valid(name, read_grant(path)):
+            if remove(path):
+                log(f"expire grant={name}")
+
+
+def granted_ancestor(uid):
+    """(pid, start, grant) of the nearest valid grant above this process, owned by uid."""
+    for pid, start in ancestors(os.getpid()):
+        name = f"{pid}-{start}"
+        g = read_grant(os.path.join(GRANT_DIR, name))
+        if g and g["uid"] == uid and grant_valid(name, g):
+            return pid, start, g
+    return None, None, None
+
+
+def grants_of(uid):
+    out = []
+    for name in sorted(os.listdir(GRANT_DIR)):
+        if not is_grant_name(name):
+            continue
+        g = read_grant(os.path.join(GRANT_DIR, name))
+        if g and g["uid"] == uid and grant_valid(name, g):
+            out.append(dict(g, pid=int(name.partition("-")[0]), key=name))
+    return out
+
+
+def remaining(g):
+    if g.get("boot_deadline") is not None:
+        return g["boot_deadline"] - boottime()
+    if g.get("expires") is not None:
+        return g["expires"] - time.time()
+    return None
+
+
+def describe(g, pid):
+    left = remaining(g)
+    until = f"，剩 {fmt_secs(left)} / {fmt_secs(left)} left" if left is not None \
+        else "，到程式關閉 / until app exits"
+    return f"{os.path.basename(g.get('exe') or '?')} (pid {pid}){until}"
+
+
+def public(g, pid):
+    left = remaining(g)
+    # Derive expires from the monotonic deadline so a wall-clock change
+    # does not leave a stale timestamp in the output.
+    return {"pid": pid, "app": os.path.basename(g.get("exe") or ""), "exe": g.get("exe"),
+            "granted": g.get("granted"),
+            "expires": None if left is None else int(time.time() + max(0, left)),
+            "seconds_left": None if left is None else max(0, int(left))}
+
+
+# ---------------------------------------------------------------------- run
+
+def resolve(cmd):
+    if "/" in cmd:
+        return cmd
+    return shutil.which(cmd, path=SAFE_PATH)
+
+
+def exec_command(path, args, env):
+    """Replace this process with the command. sudo stays the parent, so its
+    signal relay, job control and `log_exit_status` apply unchanged."""
+    # Python starts with SIGPIPE and SIGXFSZ ignored, and ignored signals
+    # survive exec: `agent-sudo cat big | head` would see EPIPE instead of
+    # dying quietly. Restore the defaults.
+    for s in (signal.SIGPIPE, signal.SIGXFSZ):
+        signal.signal(s, signal.SIG_DFL)
+    os.execve(path, args, env)
+
+
+def short(args):
+    text = repr(args)
+    return text if len(text) <= LOG_CMD_MAX else text[:LOG_CMD_MAX] + "...(truncated)"
+
+
+# ------------------------------------------------------------------- doctor
+
+def doctor():
+    ok = True
+
+    def check(cond, good, bad):
+        nonlocal ok
+        print(("  ✓ " + good) if cond else ("  ✗ " + bad))
+        ok = ok and bool(cond)
+
+    def root_owned(path, mode_ok):
+        try:
+            st = os.stat(path)
+        except OSError:
+            return False
+        return st.st_uid == 0 and not st.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and mode_ok(st)
+
+    print(f"agent-sudo {VERSION} doctor")
+    check(root_owned(HELPER, lambda st: st.st_mode & stat.S_IXUSR),
+          f"{HELPER} 已安裝 / installed (root-owned, not writable by others)",
+          f"{HELPER} 未安裝或權限不安全 / missing or unsafe permissions (must be root-owned, not group/other writable)")
+    check(root_owned(WRAPPER, lambda st: st.st_mode & stat.S_IXOTH),
+          f"{WRAPPER} 已安裝 / installed", f"{WRAPPER} 未安裝或權限不安全 / missing or unsafe permissions")
+    check(root_owned(CONFIG, lambda st: True),
+          f"{CONFIG}: {len(allowed_exes())} 個允許的 Agent 程式 / allowlisted agent app(s)",
+          f"{CONFIG} 不存在或他人可寫 / missing or writable by others")
+    check(os.path.exists(POLICY), "polkit policy 已安裝 / installed", f"缺少 / missing: {POLICY}")
+    pk = shutil.which("pkexec", path=SAFE_PATH)
+    check(pk and os.stat(pk).st_mode & stat.S_ISUID, f"pkexec: {pk}", "找不到 setuid 的 pkexec / no setuid pkexec found")
+    # Actually run the helper through sudo, ignoring cached credentials, and
+    # require its JSON answer: proves the NOPASSWD rule itself works.
+    sudo_ok = False
+    try:
+        r = subprocess.run(["sudo", "-n", "-k", "--", HELPER, "status", "--json"],
+                           capture_output=True, text=True, timeout=10)
+        sudo_ok = r.returncode in (0, 1) and json.loads(r.stdout).get("version") is not None
+    except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
+        pass
+    check(sudo_ok, "sudoers 規則生效 / sudoers rule works (helper runs without a password)",
+          "sudoers 規則沒有生效 / sudoers rule not working: run sudo ./install.sh again")
+    app = find_app(os.getuid())
+    check(app, f"目前在允許的 Agent 程式下 / running under allowlisted app: {os.path.basename(app[2]) if app else ''} (pid {app[0] if app else ''})",
+          "目前不在 /etc/agent-sudo.conf 列出的 Agent 程式下（grant 會失敗）/ not under an allowlisted agent app (grant will fail)")
+    return 0 if ok else 1
+
+
+# --------------------------------------------------------------------- main
+
+def caller_uid(env_name):
+    value = os.environ.get(env_name, "")
+    if os.geteuid() != 0 or not value.isdigit():
+        die(f"must be started through {'pkexec' if env_name == 'PKEXEC_UID' else 'sudo'}")
+    return int(value)
+
+
+def setup_grant_dir():
+    old = os.umask(0o077)
+    try:
+        os.makedirs(GRANT_DIR, mode=0o700, exist_ok=True)
+    finally:
+        os.umask(old)  # commands we exec must get the caller's umask, not ours
+    st = os.lstat(GRANT_DIR)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o077:
+        die(f"{GRANT_DIR} is not a private root-owned directory; refusing")
+
+
+def main(argv):
+    cmd = argv[0] if argv else ""
+    if cmd == "find-app":
+        app = find_app(os.getuid())
+        if not app:
+            die("not running under an allowlisted agent app (see /etc/agent-sudo.conf)", 1)
+        print(app[0], os.path.basename(app[2]))
+        return 0
+    if cmd == "doctor":
+        return doctor()
+    if cmd in ("version", "--version"):
+        print(f"agent-sudo {VERSION}")
+        return 0
+
+    if os.geteuid() != 0:
+        die("must be started through sudo or pkexec")
+    setup_grant_dir()
+    lock()
+    prune()
+
+    if cmd == "grant":
+        uid = caller_uid("PKEXEC_UID")
+        rest = argv[3:]
+        ttl = None
+        if rest:
+            if len(rest) != 2 or rest[0] != "--ttl":
+                die("usage: grant NAME PID [--ttl DURATION]", 64)
+            try:
+                ttl = parse_ttl(rest[1])
+            except ValueError as e:
+                die(str(e), 64)
+        app = find_app(uid)
+        # The dialog showed the name and pid the wrapper passed; refuse if they differ.
+        if not app or argv[1:3] != [os.path.basename(app[2]), str(app[0])]:
+            die("agent app does not match the approved request")
+        pid, start, exe, ident = app
+        now = int(time.time())
+        path = grant_path(pid, start)
+        write_grant(path, {"uid": uid, "exe": exe, "exe_id": ident, "granted": now,
+                           "expires": now + ttl if ttl else None,
+                           "boot_deadline": boottime() + ttl if ttl else None})
+        # The app could have exec'd or exited between the check and the write.
+        if not alive(pid, start) or exe_id(pid) != ident:
+            remove(path)
+            die("agent app changed while granting; try again")
+        log(f"grant uid={uid} pid={pid} exe={exe} ttl={ttl or 'app-lifetime'}")
+        until = f"{fmt_secs(ttl)} 內或關閉前 / for {fmt_secs(ttl)} or until it exits" if ttl \
+            else "關閉前 / until it exits"
+        print(f"agent-sudo: 已授權 {os.path.basename(exe)} (pid {pid})，{until}不再詢問。")
+        return 0
+
+    if cmd == "run":
+        uid = caller_uid("SUDO_UID")
+        if len(argv) < 3 or argv[1] != "--":
+            die("usage: run -- COMMAND [ARGS...]", 64)
+        pid, _, _ = granted_ancestor(uid)
+        if pid is None:
+            die("尚未授權或已過期。請先執行 agent-sudo grant / not granted (or expired), run: agent-sudo grant")
+        args = argv[2:]
+        path = resolve(args[0])
+        if not path:
+            die(f"command not found: {args[0]}", 127)
+        log(f"run uid={uid} app_pid={pid} cwd={os.getcwd()} cmd={short(args)}")
+        env = dict(os.environ, PATH=SAFE_PATH, AGENT_SUDO_UID=str(uid))
+        try:
+            exec_command(path, args, env)
+        except OSError as e:
+            die(f"{args[0]}: {e.strerror}", 127 if isinstance(e, FileNotFoundError) else 126)
+
+    if cmd == "revoke":
+        uid = caller_uid("SUDO_UID")
+        if argv[1:] == ["--all"]:
+            n = 0
+            for name in os.listdir(GRANT_DIR):
+                path = os.path.join(GRANT_DIR, name)
+                g = read_grant(path) if is_grant_name(name) else None
+                if g and g["uid"] == uid and remove(path):
+                    n += 1
+            log(f"revoke-all uid={uid} count={n}")
+            print(f"agent-sudo: 已撤銷 {n} 個授權 / revoked {n}")
+            return 0
+        if argv[1:]:
+            die("usage: revoke [--all]", 64)
+        pid, start, _ = granted_ancestor(uid)
+        if pid is None:
+            print("agent-sudo: 目前沒有授權 / nothing to revoke")
+            return 0
+        remove(grant_path(pid, start))
+        log(f"revoke uid={uid} pid={pid}")
+        print("agent-sudo: 已撤銷 / revoked")
+        return 0
+
+    if cmd == "status":
+        uid = caller_uid("SUDO_UID")
+        as_json = argv[1:] == ["--json"]
+        if argv[1:] and not as_json:
+            die("usage: status [--json]", 64)
+        pid, _, g = granted_ancestor(uid)
+        if as_json:
+            print(json.dumps({"granted": pid is not None, "version": VERSION,
+                              **({"grant": public(g, pid)} if pid else {})}))
+        else:
+            print(f"agent-sudo: 已授權 / granted: {describe(g, pid)}" if pid else "agent-sudo: 未授權 / not granted")
+        return 0 if pid else 1
+
+    if cmd == "list":
+        uid = caller_uid("SUDO_UID")
+        as_json = argv[1:] == ["--json"]
+        if argv[1:] and not as_json:
+            die("usage: list [--json]", 64)
+        grants = grants_of(uid)
+        if as_json:
+            print(json.dumps([public(g, g["pid"]) for g in grants]))
+        elif not grants:
+            print("agent-sudo: 沒有有效授權 / no active grants")
+        else:
+            for g in grants:
+                print(describe(g, g["pid"]))
+        return 0
+
+    die("usage: grant NAME PID [--ttl DUR] | run -- CMD... | revoke [--all] | "
+        "status [--json] | list [--json] | find-app | doctor | version", 64)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
