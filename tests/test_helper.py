@@ -1,4 +1,5 @@
 """Unprivileged tests for agent-sudo-helper: python3 -m unittest discover tests"""
+import io
 import importlib.machinery
 import importlib.util
 import json
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HELPER_PATH = os.path.join(ROOT, "agent-sudo-helper")
@@ -226,7 +228,7 @@ class CLI(unittest.TestCase):
     def test_unprivileged_refused(self):
         if os.geteuid() == 0:
             self.skipTest("root")
-        for cmd in (["run", "--", "true"], ["status"], ["grant", "x", "1"], ["revoke", "--all"]):
+        for cmd in (["run", "--", "true"], ["status"], ["grant", "x", "1"], ["approve", "x", "2"], ["revoke", "--all"]):
             r = self.helper(*cmd)
             self.assertEqual(r.returncode, 126, cmd)
 
@@ -239,9 +241,175 @@ class CLI(unittest.TestCase):
             r = subprocess.run(["bash", w, *args], capture_output=True, text=True)
             self.assertEqual(r.returncode, 64, args)
 
+    def test_wrapper_rejects_bad_approve_args(self):
+        w = os.path.join(ROOT, "agent-sudo")
+        bad = (
+            ["approve", "--ttl", "2x"],
+            ["approve", "--ttl", "59s"],
+            ["approve", "--ttl", "31d"],
+            ["approve", "--ttl", "1m", "--ttl", "1d"],
+            ["approve", "--bogus"],
+            ["approve", "0"],
+            ["approve", "1"],
+            ["approve", "abc"],
+            ["approve", "123", "456"],
+        )
+        for args in bad:
+            r = subprocess.run(["bash", w, *args], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 64, args)
+
     def test_wrapper_syntax(self):
         subprocess.run(["bash", "-n", os.path.join(ROOT, "agent-sudo")], check=True)
         subprocess.run(["bash", "-n", os.path.join(ROOT, "install.sh")], check=True)
+
+
+class Approve(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg = os.path.join(self.tmp.name, "agent-sudo.conf")
+        self.grant_dir = os.path.join(self.tmp.name, "grants")
+        os.mkdir(self.grant_dir, 0o700)
+        self.pid = os.getpid()
+        self.start = h.stat_fields(self.pid)[1]
+        self.exe = h.proc_exe(self.pid)
+        self.name = os.path.basename(self.exe)
+        with open(self.cfg, "w") as f:
+            f.write(self.exe + "\n")
+        self.logs = []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run_approve(self, argv, env_override=None, cfg_path=None):
+        env = dict(os.environ)
+        env["SUDO_UID"] = str(os.getuid())
+        if env_override is not None:
+            for k, v in env_override.items():
+                if v is None:
+                    env.pop(k, None)
+                else:
+                    env[k] = v
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(h, "GRANT_DIR", self.grant_dir), \
+             mock.patch.object(h, "CONFIG", cfg_path or self.cfg), \
+             mock.patch.object(h, "setup_grant_dir", lambda: None), \
+             mock.patch.object(h, "log", self.logs.append), \
+             mock.patch.object(os, "geteuid", lambda: 0), \
+             mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(sys, "stdout", out), \
+             mock.patch.object(sys, "stderr", err):
+            try:
+                rc = h.main(argv)
+            except SystemExit as e:
+                rc = e.code
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_approve_succeeds_and_records_via_sudo(self):
+        rc, out, _ = self._run_approve(["approve", self.name, str(self.pid), "--ttl", "2h"])
+        self.assertEqual(rc, 0)
+        self.assertIn(f"pid {self.pid}", out)
+        with mock.patch.object(h, "GRANT_DIR", self.grant_dir):
+            pid, start, g = h.granted_ancestor(os.getuid())
+        self.assertEqual((pid, start), (self.pid, self.start))
+        self.assertEqual(g["via"], "sudo")
+        self.assertEqual(h.public(g, pid)["via"], "sudo")
+        self.assertIn("[sudo]", h.describe(g, pid))
+        self.assertTrue(any("via=sudo" in line and f"pid={self.pid}" in line for line in self.logs))
+
+    def test_approve_rejects_not_allowlisted(self):
+        empty_cfg = os.path.join(self.tmp.name, "empty.conf")
+        with open(empty_cfg, "w") as f:
+            f.write("# empty\n")
+        rc, _, _ = self._run_approve(["approve", self.name, str(self.pid)], cfg_path=empty_cfg)
+        self.assertEqual(rc, 126)
+        self.assertEqual([x for x in os.listdir(self.grant_dir) if not x.startswith(".")], [])
+
+    def test_approve_rejects_name_mismatch(self):
+        rc, _, _ = self._run_approve(["approve", "wrong-name", str(self.pid)])
+        self.assertEqual(rc, 126)
+
+    def test_approve_rejects_bad_pid(self):
+        for bad in ("0", "1", "-5", "abc", "１２３"):
+            with self.subTest(bad=bad):
+                rc, _, _ = self._run_approve(["approve", self.name, bad])
+                self.assertEqual(rc, 64)
+
+    def test_approve_rejects_missing_or_foreign_sudo_uid(self):
+        rc, _, _ = self._run_approve(["approve", self.name, str(self.pid)], env_override={"SUDO_UID": None})
+        self.assertEqual(rc, 126)
+        rc, _, _ = self._run_approve(["approve", self.name, str(self.pid)], env_override={"SUDO_UID": str(os.getuid() + 1)})
+        self.assertEqual(rc, 126)
+
+    def test_approve_toctou_removes_grant(self):
+        real_exe_id = h.exe_id
+        calls = {"n": 0}
+
+        def shifting_id(pid):
+            calls["n"] += 1
+            return real_exe_id(pid) if calls["n"] == 1 else [0, 0]
+
+        with mock.patch.object(h, "exe_id", shifting_id):
+            rc, _, _ = self._run_approve(["approve", self.name, str(self.pid)])
+        self.assertEqual(rc, 126)
+        self.assertEqual([x for x in os.listdir(self.grant_dir) if not x.startswith(".")], [])
+
+    def test_find_apps_collapses_child_to_topmost(self):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
+        try:
+            with mock.patch.object(h, "CONFIG", self.cfg):
+                apps = h.find_apps(os.getuid())
+                pids = [a[0] for a in apps]
+                self.assertIn(self.pid, pids)
+                self.assertNotIn(child.pid, pids)
+                resolved = h.find_app(os.getuid(), start_pid=child.pid)
+                self.assertIsNotNone(resolved)
+                self.assertEqual(resolved[0], self.pid)
+        finally:
+            child.terminate()
+            child.wait(timeout=5)
+
+    def test_pick_app_non_tty_refused(self):
+        fake_in = io.StringIO("1\n")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(h, "CONFIG", self.cfg), \
+             mock.patch.object(sys, "stdin", fake_in), \
+             mock.patch.object(sys, "stdout", out), \
+             mock.patch.object(sys, "stderr", err):
+            with self.assertRaises(SystemExit) as ctx:
+                h.pick_app(os.getuid())
+        self.assertEqual(ctx.exception.code, 64)
+        self.assertIn(str(self.pid), err.getvalue())
+
+    def test_pick_app_select_and_cancel(self):
+        class FakeTTY(io.StringIO):
+            def isatty(self):
+                return True
+
+        with mock.patch.object(h, "CONFIG", self.cfg):
+            apps = h.find_apps(os.getuid())
+            idx = next(i for i, a in enumerate(apps, 1) if a[0] == self.pid)
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(sys, "stdin", FakeTTY(f"{idx}\n")), \
+                 mock.patch.object(sys, "stdout", out), \
+                 mock.patch.object(sys, "stderr", err):
+                rc = h.pick_app(os.getuid())
+            self.assertEqual(rc, 0)
+            self.assertEqual(out.getvalue().strip(), f"{self.pid} {self.name}")
+
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(sys, "stdin", FakeTTY("\n")), \
+                 mock.patch.object(sys, "stdout", out), \
+                 mock.patch.object(sys, "stderr", err):
+                rc = h.pick_app(os.getuid())
+            self.assertEqual(rc, 130)
+            self.assertEqual(out.getvalue(), "")
+
+    def test_sudoers_never_allows_nopasswd_grant_or_approve(self):
+        with open(os.path.join(ROOT, "agent-sudo.sudoers")) as f:
+            rules = [l for l in f if l.strip() and not l.strip().startswith("#")]
+        joined = "\n".join(rules)
+        self.assertNotIn("approve", joined)
+        self.assertNotIn("grant", joined)
 
 
 if __name__ == "__main__":

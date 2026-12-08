@@ -55,6 +55,7 @@ to `~/.claude/skills/agent-sudo/`; for Codex, to `~/.codex/skills/agent-sudo/`.
 | Command | |
 |---|---|
 | `agent-sudo grant [--ttl 2h]` | One polkit dialog. The grant lasts until the app exits, or the TTL (1m–30d) |
+| `agent-sudo approve [PID] [--ttl 2h]` | Approve a running allowlisted agent app from SSH or a terminal via interactive `sudo -k` (no desktop polkit dialog needed) |
 | `agent-sudo CMD...` | Run CMD as root. The exit code is CMD's |
 | `agent-sudo -- CMD...` | Same, for a CMD named like a subcommand |
 | `agent-sudo status [--json]` | This app's grant (exit 0 granted, 1 not) |
@@ -81,6 +82,13 @@ agent app (allowlisted, e.g. claude-desktop)      ← grant is tied to this proc
   the dialog. It records the app's `pid-starttime`, the executable's device and
   inode, your uid and an optional deadline in `/run/agent-sudo` (root-only,
   cleared at reboot).
+- **Remote / SSH approve** (`agent-sudo approve [PID] [--ttl DUR]`): for remote
+  or headless agent sessions where desktop polkit cannot prompt, you run
+  `agent-sudo approve` from your own SSH terminal. `approve` is intentionally
+  **not** in `NOPASSWD` sudoers — it invokes `sudo -k` to require fresh
+  interactive authentication, verifies the target PID belongs to `SUDO_UID` and
+  matches `/etc/agent-sudo.conf`, and records the grant with `via=sudo` in the
+  audit log.
 - **Run** (`sudo NOPASSWD` on the helper only): allowed only if an ancestor of
   the caller has a grant for the same uid, still has the same start time, still
   runs the same executable, and has not passed its deadline.

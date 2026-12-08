@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.2.0 — 2026-12-08
+
+### Added / 新增
+- `agent-sudo approve [PID] [--ttl DURATION]`: authorize a running allowlisted agent app from an SSH or terminal session via fresh interactive `sudo -k` (intentionally excluded from `NOPASSWD` sudoers; polkit policy remains strictly active-seat only) / 新增 `approve` 子命令，可從 SSH 或終端機以互動式 `sudo -k` 授權執行中的允許清單 Agent
+- Interactive app picker when `agent-sudo approve` is called without a PID (collapses Electron/child processes to their topmost allowlisted app root, shows cgroup scope, uptime, and grant status) / 不帶 PID 時互動列出執行中的允許清單 Agent
+- Helpful SSH `agent-sudo approve <PID>` hint when `agent-sudo grant` fails with exit 127 (non-seat/headless session) / `grant` 無法開啟桌面驗證時提示 SSH 授權指令
+- Audit log (`via=pkexec` / `via=sudo`) and `status`/`list --json` `"via"` field / 日誌與 JSON 狀態標記授權來源
+
 ## 2.1.0 — 2026-12-05
 
 ### Added / 新增

@@ -3,10 +3,12 @@
 
 grant NAME PID [--ttl DUR]   (via pkexec, needs one approval): trust one
         allowlisted agent app process until it exits, or until DUR passes.
+approve NAME PID [--ttl DUR] (via interactive sudo, NOT NOPASSWD): trust one
+        allowlisted agent app process owned by SUDO_UID from an SSH/terminal session.
 run -- CMD [ARGS...]         (via sudo NOPASSWD): run a command as root, only
         if the caller descends from a granted, still-running process.
 revoke [--all] / status [--json] / list [--json]   (via sudo NOPASSWD).
-find-app / doctor / version  (unprivileged).
+find-app [--pid PID] / pick-app / doctor / version (unprivileged).
 
 Trust model: processes of the same uid are not isolated from each other by
 this tool. Anything that can control a granted app (or run under it) gets root.
@@ -25,7 +27,7 @@ import syslog
 import tempfile
 import time
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 GRANT_DIR = "/run/agent-sudo"
 LOCK_NAME = ".lock"
 CONFIG = "/etc/agent-sudo.conf"
@@ -126,15 +128,45 @@ def allowed_exes(path=None):
     return [l for l in lines if l and not l.startswith("#")]
 
 
-def find_app(uid):
-    """Topmost ancestor owned by uid whose binary is on the allowlist.
+def target_uid():
+    """User whose agent apps to inspect (respects SUDO_UID when invoked under sudo)."""
+    sudo_uid = os.environ.get("SUDO_UID", "")
+    if os.geteuid() == 0 and sudo_uid.isascii() and sudo_uid.isdigit():
+        return int(sudo_uid)
+    return os.getuid()
+
+
+def proc_scope(pid):
+    """Best-effort systemd scope/service name from /proc/<pid>/cgroup."""
+    try:
+        with open(f"/proc/{pid}/cgroup") as f:
+            text = f.read()
+    except OSError:
+        return ""
+    for line in text.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) == 3 and parts[2].strip("/"):
+            return parts[2].rstrip("/").rsplit("/", 1)[-1]
+    return ""
+
+
+def proc_age_secs(start):
+    try:
+        ticks = os.sysconf("SC_CLK_TCK")
+        return max(0, int(boottime() - int(start) / ticks))
+    except (OSError, ValueError, ZeroDivisionError):
+        return None
+
+
+def find_app(uid, start_pid=None):
+    """Topmost ancestor of start_pid (default: self) owned by uid whose binary is on the allowlist.
 
     Returns a snapshot (pid, start, exe, exe_id) taken while it was checked,
     so the grant records exactly what passed the allowlist.
     """
     patterns = allowed_exes()
     found = None
-    for pid, start in ancestors(os.getpid()):
+    for pid, start in ancestors(os.getpid() if start_pid is None else start_pid):
         try:
             owner = proc_uid(pid)
         except OSError:
@@ -145,6 +177,100 @@ def find_app(uid):
                 and any(fnmatch.fnmatchcase(exe, p) for p in patterns)):
             found = (pid, start, exe, ident)
     return found
+
+
+def find_apps(uid):
+    """All running topmost allowlisted agent apps owned by uid, sorted by pid."""
+    patterns = allowed_exes()
+    if not patterns:
+        return []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return []
+    candidates = {}
+    for entry in entries:
+        if not (entry.isascii() and entry.isdigit()):
+            continue
+        pid = int(entry)
+        if pid <= 1:
+            continue
+        try:
+            if proc_uid(pid) != uid:
+                continue
+            _, start = stat_fields(pid)
+        except (OSError, ValueError, IndexError):
+            continue
+        exe = proc_exe(pid)
+        ident = exe_id(pid)
+        if (exe and ident and exe == proc_exe(pid)
+                and any(fnmatch.fnmatchcase(exe, p) for p in patterns)):
+            candidates[pid] = (pid, start, exe, ident)
+    roots = {}
+    for pid in candidates:
+        top = None
+        for apid, _ in ancestors(pid):
+            if apid in candidates:
+                top = apid
+        if top is not None:
+            roots[top] = candidates[top]
+    return [roots[p] for p in sorted(roots)]
+
+
+def parse_granted_map(text):
+    if not text:
+        return {}
+    try:
+        items = json.loads(text)
+    except ValueError:
+        return {}
+    if not isinstance(items, list):
+        return {}
+    return {int(g["pid"]): g for g in items
+            if isinstance(g, dict) and isinstance(g.get("pid"), int)}
+
+
+def pick_app(uid, granted_json=""):
+    apps = find_apps(uid)
+    if not apps:
+        die("目前沒有執行中的允許清單 Agent 程式（見 /etc/agent-sudo.conf）/ "
+            "no running allowlisted agent apps (see /etc/agent-sudo.conf)", 1)
+    granted = parse_granted_map(granted_json)
+    print("執行中的允許清單 Agent 程式 / Running allowlisted agent apps:", file=sys.stderr)
+    for i, (pid, start, exe, _) in enumerate(apps, 1):
+        name = os.path.basename(exe)
+        scope = proc_scope(pid)
+        age = proc_age_secs(start)
+        meta = []
+        if scope:
+            meta.append(scope)
+        if age is not None:
+            meta.append(f"up {fmt_secs(age)}")
+        if pid in granted:
+            left = granted[pid].get("seconds_left")
+            tag = f"已授權，剩 {fmt_secs(left)}" if left is not None else "已授權 / granted"
+            meta.append(f"[{tag}]")
+        extra = f"  ({', '.join(meta)})" if meta else ""
+        print(f"  [{i}] {name}  pid {pid}{extra}", file=sys.stderr)
+        print(f"      {exe}", file=sys.stderr)
+    if not sys.stdin.isatty():
+        die("非互動終端機，請指定 PID：agent-sudo approve <PID> / "
+            "not a TTY; pass a PID: agent-sudo approve <PID>", 64)
+    prompt = f"選擇編號 [1-{len(apps)}]（Enter 取消）/ Pick [1-{len(apps)}] (Enter to cancel): "
+    try:
+        print(prompt, end="", file=sys.stderr, flush=True)
+        choice = sys.stdin.readline()
+    except KeyboardInterrupt:
+        print(file=sys.stderr)
+        return 130
+    choice = choice.strip()
+    if not choice or choice.lower() in ("q", "quit"):
+        return 130
+    if not (choice.isascii() and choice.isdigit()) or not (1 <= int(choice) <= len(apps)):
+        die(f"無效選擇 / invalid selection: {choice!r}", 64)
+    pid, _, exe, _ = apps[int(choice) - 1]
+    print(pid, os.path.basename(exe))
+    return 0
 
 
 def parse_ttl(text):
@@ -296,17 +422,21 @@ def describe(g, pid):
     left = remaining(g)
     until = f"，剩 {fmt_secs(left)} / {fmt_secs(left)} left" if left is not None \
         else "，到程式關閉 / until app exits"
-    return f"{os.path.basename(g.get('exe') or '?')} (pid {pid}){until}"
+    via = f" [{g['via']}]" if g.get("via") == "sudo" else ""
+    return f"{os.path.basename(g.get('exe') or '?')} (pid {pid}){via}{until}"
 
 
 def public(g, pid):
     left = remaining(g)
     # Derive expires from the monotonic deadline so a wall-clock change
     # does not leave a stale timestamp in the output.
-    return {"pid": pid, "app": os.path.basename(g.get("exe") or ""), "exe": g.get("exe"),
+    data = {"pid": pid, "app": os.path.basename(g.get("exe") or ""), "exe": g.get("exe"),
             "granted": g.get("granted"),
             "expires": None if left is None else int(time.time() + max(0, left)),
             "seconds_left": None if left is None else max(0, int(left))}
+    if g.get("via"):
+        data["via"] = g["via"]
+    return data
 
 
 # ---------------------------------------------------------------------- run
@@ -375,7 +505,7 @@ def doctor():
           "sudoers 規則沒有生效 / sudoers rule not working: run sudo ./install.sh again")
     app = find_app(os.getuid())
     check(app, f"目前在允許的 Agent 程式下 / running under allowlisted app: {os.path.basename(app[2]) if app else ''} (pid {app[0] if app else ''})",
-          "目前不在 /etc/agent-sudo.conf 列出的 Agent 程式下（grant 會失敗）/ not under an allowlisted agent app (grant will fail)")
+          "目前不在 /etc/agent-sudo.conf 列出的 Agent 程式下（grant 會失敗；SSH 請用 agent-sudo approve）/ not under an allowlisted agent app (grant will fail; from SSH use agent-sudo approve)")
     return 0 if ok else 1
 
 
@@ -383,9 +513,38 @@ def doctor():
 
 def caller_uid(env_name):
     value = os.environ.get(env_name, "")
-    if os.geteuid() != 0 or not value.isdigit():
+    if os.geteuid() != 0 or not (value.isascii() and value.isdigit()):
         die(f"must be started through {'pkexec' if env_name == 'PKEXEC_UID' else 'sudo'}")
     return int(value)
+
+
+def parse_grant_ttl(rest, usage_msg):
+    if not rest:
+        return None
+    if len(rest) != 2 or rest[0] != "--ttl":
+        die(usage_msg, 64)
+    try:
+        return parse_ttl(rest[1])
+    except ValueError as e:
+        die(str(e), 64)
+
+
+def record_grant(uid, app, ttl, via):
+    pid, start, exe, ident = app
+    now = int(time.time())
+    path = grant_path(pid, start)
+    write_grant(path, {"uid": uid, "exe": exe, "exe_id": ident, "granted": now,
+                       "expires": now + ttl if ttl else None,
+                       "boot_deadline": boottime() + ttl if ttl else None,
+                       "via": via})
+    # The app could have exec'd or exited between the check and the write.
+    if not alive(pid, start) or exe_id(pid) != ident:
+        remove(path)
+        die("agent app changed while granting; try again")
+    log(f"grant uid={uid} pid={pid} exe={exe} ttl={ttl or 'app-lifetime'} via={via}")
+    until = f"{fmt_secs(ttl)} 內或關閉前 / for {fmt_secs(ttl)} or until it exits" if ttl \
+        else "關閉前 / until it exits"
+    print(f"agent-sudo: 已授權 {os.path.basename(exe)} (pid {pid})，{until}不再詢問。")
 
 
 def setup_grant_dir():
@@ -402,11 +561,33 @@ def setup_grant_dir():
 def main(argv):
     cmd = argv[0] if argv else ""
     if cmd == "find-app":
-        app = find_app(os.getuid())
-        if not app:
-            die("not running under an allowlisted agent app (see /etc/agent-sudo.conf)", 1)
+        if argv[1:]:
+            if len(argv) != 3 or argv[1] != "--pid":
+                die("usage: find-app [--pid PID]", 64)
+            if not (argv[2].isascii() and argv[2].isdigit()) or int(argv[2]) <= 1:
+                die(f"bad pid: {argv[2]!r}", 64)
+            req_pid = int(argv[2])
+            app = find_app(target_uid(), start_pid=req_pid)
+            if not app:
+                die(f"pid {req_pid} 不是你的允許清單 Agent 程式（見 /etc/agent-sudo.conf）/ "
+                    f"pid {req_pid} is not an allowlisted agent app owned by you", 1)
+            if app[0] != req_pid:
+                print(f"agent-sudo: pid {req_pid} 屬於 {os.path.basename(app[2])} (pid {app[0]})",
+                      file=sys.stderr)
+        else:
+            app = find_app(os.getuid())
+            if not app:
+                die("not running under an allowlisted agent app (see /etc/agent-sudo.conf)", 1)
         print(app[0], os.path.basename(app[2]))
         return 0
+    if cmd == "pick-app":
+        granted_json = ""
+        if argv[1:]:
+            if len(argv) == 3 and argv[1] == "--granted-json":
+                granted_json = argv[2]
+            else:
+                die("usage: pick-app [--granted-json JSON]", 64)
+        return pick_app(target_uid(), granted_json)
     if cmd == "doctor":
         return doctor()
     if cmd in ("version", "--version"):
@@ -416,38 +597,38 @@ def main(argv):
     if os.geteuid() != 0:
         die("must be started through sudo or pkexec")
     setup_grant_dir()
-    lock()
-    prune()
+    lock_fd = lock()
+    try:
+        prune()
+        return _main_privileged(cmd, argv)
+    finally:
+        os.close(lock_fd)
 
+
+def _main_privileged(cmd, argv):
     if cmd == "grant":
         uid = caller_uid("PKEXEC_UID")
-        rest = argv[3:]
-        ttl = None
-        if rest:
-            if len(rest) != 2 or rest[0] != "--ttl":
-                die("usage: grant NAME PID [--ttl DURATION]", 64)
-            try:
-                ttl = parse_ttl(rest[1])
-            except ValueError as e:
-                die(str(e), 64)
+        if len(argv) < 3:
+            die("usage: grant NAME PID [--ttl DURATION]", 64)
+        ttl = parse_grant_ttl(argv[3:], "usage: grant NAME PID [--ttl DURATION]")
         app = find_app(uid)
         # The dialog showed the name and pid the wrapper passed; refuse if they differ.
         if not app or argv[1:3] != [os.path.basename(app[2]), str(app[0])]:
             die("agent app does not match the approved request")
-        pid, start, exe, ident = app
-        now = int(time.time())
-        path = grant_path(pid, start)
-        write_grant(path, {"uid": uid, "exe": exe, "exe_id": ident, "granted": now,
-                           "expires": now + ttl if ttl else None,
-                           "boot_deadline": boottime() + ttl if ttl else None})
-        # The app could have exec'd or exited between the check and the write.
-        if not alive(pid, start) or exe_id(pid) != ident:
-            remove(path)
-            die("agent app changed while granting; try again")
-        log(f"grant uid={uid} pid={pid} exe={exe} ttl={ttl or 'app-lifetime'}")
-        until = f"{fmt_secs(ttl)} 內或關閉前 / for {fmt_secs(ttl)} or until it exits" if ttl \
-            else "關閉前 / until it exits"
-        print(f"agent-sudo: 已授權 {os.path.basename(exe)} (pid {pid})，{until}不再詢問。")
+        record_grant(uid, app, ttl, via="pkexec")
+        return 0
+
+    if cmd == "approve":
+        uid = caller_uid("SUDO_UID")
+        if len(argv) < 3:
+            die("usage: approve NAME PID [--ttl DURATION]", 64)
+        ttl = parse_grant_ttl(argv[3:], "usage: approve NAME PID [--ttl DURATION]")
+        if not (argv[2].isascii() and argv[2].isdigit()) or int(argv[2]) <= 1:
+            die(f"bad pid: {argv[2]!r}", 64)
+        app = find_app(uid, start_pid=int(argv[2]))
+        if not app or argv[1:3] != [os.path.basename(app[2]), str(app[0])]:
+            die("target process is not an allowlisted agent app owned by you")
+        record_grant(uid, app, ttl, via="sudo")
         return 0
 
     if cmd == "run":
@@ -519,8 +700,8 @@ def main(argv):
                 print(describe(g, g["pid"]))
         return 0
 
-    die("usage: grant NAME PID [--ttl DUR] | run -- CMD... | revoke [--all] | "
-        "status [--json] | list [--json] | find-app | doctor | version", 64)
+    die("usage: grant NAME PID [--ttl DUR] | approve NAME PID [--ttl DUR] | run -- CMD... | "
+        "revoke [--all] | status [--json] | list [--json] | find-app [--pid PID] | pick-app | doctor | version", 64)
 
 
 if __name__ == "__main__":

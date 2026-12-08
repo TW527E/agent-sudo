@@ -17,9 +17,10 @@ Your shell has no terminal, so plain `sudo` cannot ask for a password and fails.
 1. Check: `agent-sudo status`. Exit 0 means granted, exit 1 means not granted.
 2. If not granted, tell the user in one line that a dialog is about to ask them to allow root until the app is closed, then run `agent-sudo grant`. They approve with face recognition or their password.
    - Exit 126 means the user declined or cancelled. Do not retry on your own: ask them, or do the task without root.
+   - Exit 127 (e.g., running in a remote Hub / headless / non-seat session where desktop polkit cannot prompt) prints an `agent-sudo approve <pid>` hint. Relay that command to the user so they can approve it from their SSH terminal (never try to run `agent-sudo approve` yourself), and wait for them to confirm before checking `agent-sudo status`.
    - "not running under an allowlisted agent app" means this app is not listed in `/etc/agent-sudo.conf`. Tell the user and stop.
 3. Run commands: `agent-sudo <command> [args...]`, for example `agent-sudo pacman -S --noconfirm htop`. The exit code is the command's own.
-   - If a command is literally named `grant`, `status`, `list`, `revoke`, `log`, `doctor` or `version`, use `agent-sudo -- <command>`.
+   - If a command is literally named `grant`, `approve`, `status`, `list`, `revoke`, `log`, `doctor` or `version`, use `agent-sudo -- <command>`.
    - "not granted (or expired)" in the middle of work means the grant ended (time limit, revoke, or app restart). Go back to step 2.
 
 ## Other commands

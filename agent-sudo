@@ -7,17 +7,28 @@ H=/usr/local/libexec/agent-sudo-helper
 usage() {
   cat >&2 <<'USAGE'
 用法 / usage:
-  agent-sudo grant [--ttl 2h]   跳出一次確認；同意後到 Agent 程式關閉前（或時限到）都不再詢問
-  agent-sudo <command...>       以 root 執行（需要已授權）
-  agent-sudo -- <command...>    同上；命令名稱和子命令撞名時使用
-  agent-sudo status [--json]    查看這個 Agent 是否已授權（0=已授權, 1=未授權）
-  agent-sudo list [--json]      列出你所有有效的授權
-  agent-sudo revoke [--all]     立刻撤銷這個 Agent 的授權（--all：全部）
-  agent-sudo log [N]            顯示最近 N 筆授權與 root 指令事件（含結束碼，預設 20）
-  agent-sudo doctor             檢查安裝與目前環境
+  agent-sudo grant [--ttl 2h]         跳出一次桌面確認；同意後到 Agent 程式關閉前（或時限到）都不再詢問
+  agent-sudo approve [PID] [--ttl 2h] 從 SSH 或終端機以 sudo 授權執行中的 Agent（不需桌面視窗）
+  agent-sudo <command...>             以 root 執行（需要已授權）
+  agent-sudo -- <command...>          同上；命令名稱和子命令撞名時使用
+  agent-sudo status [--json]          查看這個 Agent 是否已授權（0=已授權, 1=未授權）
+  agent-sudo list [--json]            列出你所有有效的授權
+  agent-sudo revoke [--all]           立刻撤銷這個 Agent 的授權（--all：全部）
+  agent-sudo log [N]                  顯示最近 N 筆授權與 root 指令事件（含結束碼，預設 20）
+  agent-sudo doctor                   檢查安裝與目前環境
   agent-sudo version
 USAGE
   exit 64
+}
+
+validate_ttl() {
+  local d=$1
+  local -A unit=([s]=1 [m]=60 [h]=3600 [d]=86400)
+  if ! [[ $d =~ ^([1-9][0-9]{0,6})([smhd])$ ]] \
+     || (( BASH_REMATCH[1] * unit[${BASH_REMATCH[2]}] < 60 || BASH_REMATCH[1] * unit[${BASH_REMATCH[2]}] > 2592000 )); then
+    echo "agent-sudo: bad duration '$d' (use e.g. 30m, 2h, 1d; 1m–30d)" >&2
+    exit 64
+  fi
 }
 
 case ${1:-} in
@@ -34,17 +45,61 @@ case ${1:-} in
       esac
     done
     # Fail before the dialog; the helper re-validates as root.
-    if ((${#ttl[@]})); then
-      d=${ttl[1]}
-      declare -A unit=([s]=1 [m]=60 [h]=3600 [d]=86400)
-      if ! [[ $d =~ ^([1-9][0-9]{0,6})([smhd])$ ]] \
-         || (( BASH_REMATCH[1] * unit[${BASH_REMATCH[2]}] < 60 || BASH_REMATCH[1] * unit[${BASH_REMATCH[2]}] > 2592000 )); then
-        echo "agent-sudo: bad duration '$d' (use e.g. 30m, 2h, 1d; 1m–30d)" >&2; exit 64
-      fi
-    fi
+    ((${#ttl[@]})) && validate_ttl "${ttl[1]}"
     app=$("$H" find-app) || exit $?
     read -r pid name <<<"$app"
-    exec /usr/bin/pkexec "$H" grant "$name" "$pid" "${ttl[@]}" ;;
+    rc=0
+    /usr/bin/pkexec "$H" grant "$name" "$pid" "${ttl[@]}" || rc=$?
+    if ((rc == 127)); then
+      printf 'agent-sudo: 無法開啟本機桌面驗證（例如在 SSH 或遠端 session）。\n' >&2
+      printf '請在你的 SSH 終端機執行 / From your SSH terminal, run:\n  agent-sudo approve %s' "$pid" >&2
+      ((${#ttl[@]})) && printf ' --ttl %s' "${ttl[1]}" >&2
+      printf '\n' >&2
+    fi
+    exit "$rc" ;;
+  approve)
+    shift
+    ttl=()
+    req_pid=""
+    while (($#)); do
+      case $1 in
+        --ttl)
+          ((${#ttl[@]} == 0)) || { echo "agent-sudo: approve takes at most one --ttl" >&2; usage; }
+          (($# >= 2)) || usage
+          ttl=(--ttl "$2"); shift 2 ;;
+        --ttl=*)
+          ((${#ttl[@]} == 0)) || { echo "agent-sudo: approve takes at most one --ttl" >&2; usage; }
+          ttl=(--ttl "${1#*=}"); shift ;;
+        -*)
+          echo "agent-sudo: unknown approve option: $1" >&2; usage ;;
+        *)
+          [[ -z $req_pid ]] || { echo "agent-sudo: approve takes at most one PID" >&2; usage; }
+          [[ $1 =~ ^[1-9][0-9]*$ && $1 != "1" ]] || { echo "agent-sudo: bad pid '$1'" >&2; exit 64; }
+          req_pid=$1; shift ;;
+      esac
+    done
+    ((${#ttl[@]})) && validate_ttl "${ttl[1]}"
+    if [[ -n $req_pid ]]; then
+      app=$("$H" find-app --pid "$req_pid") || exit $?
+    else
+      granted=""
+      if ((EUID == 0)); then
+        granted=$("$H" list --json 2>/dev/null || true)
+      else
+        granted=$(sudo -n "$H" list --json 2>/dev/null || true)
+      fi
+      app=$("$H" pick-app --granted-json "$granted") || exit $?
+    fi
+    read -r pid name <<<"$app"
+    if ((${#ttl[@]})); then
+      echo "agent-sudo: 即將授權 / Approving $name (pid $pid), ttl ${ttl[1]}" >&2
+    else
+      echo "agent-sudo: 即將授權 / Approving $name (pid $pid), until it exits" >&2
+    fi
+    if ((EUID == 0)) && [[ -n ${SUDO_UID:-} ]]; then
+      exec "$H" approve "$name" "$pid" "${ttl[@]}"
+    fi
+    exec /usr/bin/sudo -k -- "$H" approve "$name" "$pid" "${ttl[@]}" ;;
   revoke|status|list)
     exec sudo -n "$H" "$@" ;;
   log)

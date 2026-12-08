@@ -46,6 +46,7 @@ agent-sudo doctor          # 檢查
 | 指令 | |
 |---|---|
 | `agent-sudo grant [--ttl 2h]` | 跳出一次 polkit 視窗；授權到程式關閉，或到時限（1 分鐘～30 天） |
+| `agent-sudo approve [PID] [--ttl 2h]` | 從 SSH 或終端機以互動式 `sudo -k` 授權執行中的允許清單 Agent（不需本機桌面視窗） |
 | `agent-sudo 指令...` | 以 root 執行，結束碼就是該指令的結束碼 |
 | `agent-sudo -- 指令...` | 同上；指令名稱和子命令撞名時使用 |
 | `agent-sudo status [--json]` | 這個程式的授權狀態（0＝已授權，1＝未授權） |
@@ -68,6 +69,7 @@ Agent 程式（在允許清單內，例如 claude-desktop）   ← 授權綁在�
 ```
 
 - **授權**（`pkexec`，`auth_admin`）：helper 以 root 身分重新從程序樹找出 Agent 程式，和視窗顯示的名稱、pid 不同就拒絕。它把程式的 `pid-啟動時間`、執行檔的 device/inode、你的 uid 和選用的期限記在 `/run/agent-sudo`（只有 root 能讀，重開機清空）。
+- **SSH 遠端授權**（`agent-sudo approve [PID] [--ttl DUR]`）：當 Agent 跑在沒有本機桌面 seat 的遠端或 headless session 時，你在自己的 SSH 終端機執行 `agent-sudo approve`（不帶 PID 會列出執行中的允許清單 Agent 讓你挑）。`approve` 刻意**不加入** `NOPASSWD` sudoers，透過 `sudo -k` 強制要求新鮮的互動驗證，並以 root 重新驗證目標 PID 屬於 `SUDO_UID` 且符合 `/etc/agent-sudo.conf`，稽核日誌會標記 `via=sudo`。
 - **執行**（只對 helper 開放 `sudo NOPASSWD`）：呼叫者的上層程序必須有同一個 uid 的授權，而且該程序的啟動時間沒變、執行檔沒變、還沒過期。
 - 往上找父程序時，每一層讀完都會回頭和子程序確認，被回收再利用的 pid 無法冒充進來。
 - 時限用 `CLOCK_BOOTTIME` 計算，改系統時鐘無法延長。
